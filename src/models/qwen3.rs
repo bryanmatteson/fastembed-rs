@@ -7,6 +7,8 @@ extern crate accelerate_src;
 use candle_core::{DType, Device, IndexOp, Result, Tensor, D};
 use candle_nn::{linear, linear_no_bias, Activation, Linear, Module, VarBuilder};
 use serde::Deserialize;
+use std::collections::{BTreeSet, HashMap};
+use std::fs;
 use std::path::PathBuf;
 
 #[cfg(feature = "hf-hub")]
@@ -34,6 +36,12 @@ pub struct Config {
     pub vocab_size: usize,
     #[serde(default)]
     pub max_window_layers: usize,
+}
+
+#[derive(Deserialize, Debug)]
+struct SafetensorsIndex {
+    #[serde(default)]
+    weight_map: HashMap<String, String>,
 }
 
 impl Config {
@@ -524,9 +532,31 @@ impl Qwen3TextEmbedding {
         .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
 
         // Load weights (single or sharded)
-        let weight_files: Vec<PathBuf> = if let Ok(p) = repo.get("model.safetensors") {
+        let mut weight_files: Vec<PathBuf> = if let Ok(p) = repo.get("model.safetensors") {
             vec![p]
+        } else if let Ok(index_path) = repo.get("model.safetensors.index.json") {
+            let index_bytes =
+                fs::read(&index_path).map_err(|e| candle_core::Error::Msg(e.to_string()))?;
+            let index: SafetensorsIndex = serde_json::from_slice(&index_bytes)
+                .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
+            let shard_names: BTreeSet<String> = index.weight_map.values().cloned().collect();
+            if shard_names.is_empty() {
+                Vec::new()
+            } else {
+                let mut files = Vec::with_capacity(shard_names.len());
+                for shard in shard_names {
+                    let path = repo
+                        .get(&shard)
+                        .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
+                    files.push(path);
+                }
+                files
+            }
         } else {
+            Vec::new()
+        };
+
+        if weight_files.is_empty() {
             let mut files = Vec::new();
             for i in 1.. {
                 let candidates: Vec<_> = (1..=20)
@@ -545,8 +575,8 @@ impl Qwen3TextEmbedding {
                     "Could not locate model.safetensors or sharded weight files".into(),
                 ));
             }
-            files
-        };
+            weight_files = files;
+        }
 
         let vb = unsafe { VarBuilder::from_mmaped_safetensors(&weight_files, dtype, device)? };
         let model = Qwen3Model::new(cfg, vb)?;
